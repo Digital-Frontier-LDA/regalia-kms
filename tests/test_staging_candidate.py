@@ -1493,3 +1493,37 @@ class ExceptedSelfTestBlocks(unittest.TestCase):
             with self.assertRaises(ValueError) as caught:
                 check_candidate(self.directory, self.needles)
         self.assertIn("rootfs.tar member %s (raw): seed (raw)" % self.FAKE_PATH, str(caught.exception))
+
+    def test_excepted_copies_cannot_hide_a_foreign_block(self):
+        # 250 raw copies of an excepted block followed by one foreign PEM block:
+        # the copies count nowhere (no cap, no truncation), and the foreign block
+        # is still found, named, and refused.
+        content = self.block + self.block
+        foreign = (b"-----BEGIN EC PRIVATE KEY-----\r\n"
+                   + base64.b64encode(b"\x30\x77\x02\x01\x01" + bytes(range(4, 48))) + b"\r\n"
+                   + b"-----END EC PRIVATE KEY-----\r\n")
+        with self.patched(content):
+            self.tar_with_members([(self.FAKE_PATH, content)])
+            (self.directory / "copies.bin").write_bytes(self.block * 250 + foreign)
+            with self.assertRaises(ValueError) as caught:
+                check_candidate(self.directory, self.needles)
+        message = str(caught.exception)
+        self.assertIn("copies.bin: PEM private key block (EC PRIVATE KEY)", message)
+        self.assertNotIn("more hits not listed", message)
+
+    def test_foreign_block_sharing_the_first_line_is_refused(self):
+        # A foreign block that shares the header and first base64 line of an
+        # excepted block but differs later: the recorded span runs through the
+        # END line, so the copy does not match: refused.
+        content = self.block + self.block
+        first_line = self.block.split(b"\r\n")[1]
+        foreign = (b"-----BEGIN RSA PRIVATE KEY-----\r\n"
+                   + first_line + b"\r\n"
+                   + base64.b64encode(b"\x30\x82\x04\xa5\x02\x01\x01" + bytes(range(41, 85))) + b"\r\n"
+                   + b"-----END RSA PRIVATE KEY-----\r\n")
+        with self.patched(content):
+            self.tar_with_members([(self.FAKE_PATH, content)])
+            (self.directory / "foreign.bin").write_bytes(foreign)
+            with self.assertRaises(ValueError) as caught:
+                check_candidate(self.directory, self.needles)
+        self.assertIn("foreign.bin: PEM private key block (RSA PRIVATE KEY)", str(caught.exception))

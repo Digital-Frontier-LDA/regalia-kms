@@ -338,28 +338,36 @@ def private_needles(private):
     return needles
 
 
-def find_hits(data, needles, start=0, end=None):
+def find_hits(data, needles, start=0, end=None, spans=None):
     """Every hit in `data` within [start, end), as (start, end, what), bounded: at most
     HIT_LIMIT positions per search (the PEM regex, the no-line-break candidate, and each
     needle) per scan. The searches
-    use find/search bounds on the buffer itself, never a copy of it. Returns (hits, capped):
-    capped is true when a search stopped at its cap with more positions still matching, so the
-    run must say more were not listed. The offsets locate a hit; they are never printed: a
-    message may name WHERE and WHAT, never the matched bytes or where in the secret they sat."""
+    use find/search bounds on the buffer itself, never a copy of it. Returns (hits, capped,
+    excepted): capped is true when a search stopped at its cap with more positions still
+    matching, so the run must say more were not listed; excepted counts the PEM hits that
+    exactly match a recorded excepted block (when spans is given) -- they count nowhere
+    else: not in the cap, not in capped, so a run of excepted copies cannot hide a real
+    hit past the cap. The offsets locate a hit; they are never printed: a message may
+    name WHERE and WHAT, never the matched bytes or where in the secret they sat."""
     if end is None:
         end = len(data)
     hits = []
     capped = False
+    excepted = 0
     pem_starts = set()
     pos = start
     while pos < end:
         match = PRIVATE_PEM.search(data, pos, end)
         if match is None:
             break
-        if len(hits) >= HIT_LIMIT:
+        what = "PEM private key block (%s)" % pem_label(data, match.start())
+        if spans is not None and _pem_hit_excepted(data, match.start(), what, spans):
+            excepted += 1
+        elif len(hits) >= HIT_LIMIT:
             capped = True
             break
-        hits.append((match.start(), match.end(), "PEM private key block (%s)" % pem_label(data, match.start())))
+        else:
+            hits.append((match.start(), match.end(), what))
         pem_starts.add(match.start())
         pos = match.end()
     # A no-line-break candidate is a hit only when its run decodes to key-shaped
@@ -379,14 +387,18 @@ def find_hits(data, needles, start=0, end=None):
         run = data[match.start(1):min(match.end(1), match.start(1) + 96)]
         header = data[match.start():min(match.start(1), match.start() + 64)]
         if match.start() not in pem_starts and key_shaped(run, b"PGP" in header):
-            if found == HIT_LIMIT:
+            what = "PEM private key block (%s)" % pem_label(data, match.start())
+            if spans is not None and _pem_hit_excepted(data, match.start(), what, spans):
+                excepted += 1
+            elif found == HIT_LIMIT:
                 capped = True
                 break
-            found += 1
-            if len(hits) >= HIT_LIMIT:
+            elif len(hits) >= HIT_LIMIT:
                 capped = True
                 break
-            hits.append((match.start(), match.end(), "PEM private key block (%s)" % pem_label(data, match.start())))
+            else:
+                found += 1
+                hits.append((match.start(), match.end(), what))
         pos = match.end()
     for value, label in needles.items():
         next_start = data.find(value, start, end)
@@ -397,7 +409,7 @@ def find_hits(data, needles, start=0, end=None):
             found += 1
         if found == HIT_LIMIT and next_start >= 0:
             capped = True
-    return hits, capped
+    return hits, capped, excepted
 
 
 # The one narrow exception: GnuTLS compiles its published self-test keys into the
@@ -411,6 +423,12 @@ EXCEPTED_PATH = "usr/lib/x86_64-linux-gnu/libgnutls.so.30.40.3"
 EXCEPTED_SHA256 = "4b14edde42e7cbeefd8a6d88d035e096f2e6412a535388bb1d073a1c196e2822"
 EXCEPTED_MAX_BLOCKS = 12
 
+# A recorded excepted block runs through the end of its -----END ...----- line,
+# at most this many bytes; a block with no END line within the bound is not
+# recorded, so raw copies of it are not excepted.
+EXCEPTED_BLOCK_MAX = 8 * 1024
+_END_LINE = re.compile(rb"-----END [A-Z0-9-]+-----")
+
 
 def _excepted_path(name):
     # The one form the member name is compared in: after stripping a leading
@@ -423,19 +441,25 @@ def _excepted_path(name):
 
 
 def excepted_block_info(data, start=0, end=None):
-    # The PEM blocks of one region: (count, the set of their matched byte spans,
-    # from header to the end of the matched run), or None when the region holds
+    # The PEM blocks of one region: (count, the set of their recorded byte spans,
+    # each from the start of the header through the end of the block's
+    # -----END ...----- line, bounded at 8 KiB), or None when the region holds
     # more than EXCEPTED_MAX_BLOCKS blocks, in which case nothing in it is
-    # excepted.
+    # excepted. A block with no END line within the bound is not recorded.
     if end is None:
         end = len(data)
-    found, _capped = find_hits(data, {}, start, end)
-    blocks = [bytes(data[block_start:block_end])
-              for block_start, block_end, what in found
-              if what.startswith("PEM private key block")]
-    if len(blocks) > EXCEPTED_MAX_BLOCKS:
+    found, _capped, _excepted = find_hits(data, {}, start, end)
+    count = 0
+    spans = set()
+    for block_start, _block_end, what in found:
+        if what.startswith("PEM private key block"):
+            count += 1
+            span = _excepted_span(data, block_start, end)
+            if span is not None:
+                spans.add(span)
+    if count > EXCEPTED_MAX_BLOCKS:
         return None
-    return len(blocks), set(blocks)
+    return count, spans
 
 
 def excepted_block_spans(rootfs):
@@ -464,13 +488,33 @@ def excepted_block_spans(rootfs):
     return info[1] if info is not None else set()
 
 
-def _pem_hit_excepted(data, start, end, what, spans):
-    # A raw-copy hit is excepted only when it is a PEM block whose bytes are
-    # exactly one of the recorded excepted block spans. Needle hits (our key
+def _excepted_span(data, start, end):
+    # One block's recorded bytes: from the start of its header through the end
+    # of its -----END ...----- line, at most EXCEPTED_BLOCK_MAX bytes. A block
+    # with no END line within the bound is not recorded: None.
+    limit = min(start + EXCEPTED_BLOCK_MAX, end, len(data))
+    match = _END_LINE.search(data, start, limit)
+    if match is None:
+        return None
+    pos = match.end()
+    if pos < limit and data[pos:pos + 2] == b"\r\n":
+        pos += 2
+    elif pos < limit and data[pos:pos + 1] in (b"\n", b"\r"):
+        pos += 1
+    return bytes(data[start:min(pos, limit)])
+
+
+def _pem_hit_excepted(data, start, what, spans):
+    # A raw-copy hit is excepted only when the same number of bytes from the
+    # hit start equals one of the recorded blocks exactly. Needle hits (our key
     # material, any encoding) are never excepted, and any other PEM hit is
     # refused as today.
-    return (what.startswith("PEM private key block") and bool(spans)
-            and bytes(data[start:end]) in spans)
+    if not what.startswith("PEM private key block") or not spans:
+        return False
+    for block in spans:
+        if start + len(block) <= len(data) and bytes(data[start:start + len(block)]) == block:
+            return True
+    return False
 
 
 def excepted_line(place, count):
@@ -517,12 +561,8 @@ def scan_initrd(path, needles, hits, spans=None, excepted_lines=None):
                 archive.flush()
                 del unpacked
                 with mmap.mmap(archive.fileno(), 0, access=mmap.ACCESS_READ) as contents:
-                    found, capped = find_hits(contents, needles)
-                    excepted_here = 0
+                    found, capped, excepted_here = find_hits(contents, needles, spans=spans)
                     for _start, _end, what in found:
-                        if _pem_hit_excepted(contents, _start, _end, what, spans):
-                            excepted_here += 1
-                            continue
                         hits.add("initrd.img stream %d" % stream, what)
                         if hits.truncated:
                             break
@@ -585,7 +625,7 @@ def _scan_rootfs_members(path, needles, hits, needle_forms, data, spans, excepte
                 break
             if not sparse and member_size:
                 place = "rootfs.tar member %s (raw)" % escape_name(name, needle_forms)
-                found, capped = find_hits(data, needles, offset_data, offset_data + member_size)
+                found, capped, _excepted = find_hits(data, needles, offset_data, offset_data + member_size)
                 excepted = None
                 if _excepted_path(name) and \
                         hashlib.sha256(data[offset_data:offset_data + member_size]).hexdigest() == EXCEPTED_SHA256:
@@ -611,7 +651,7 @@ def _scan_rootfs_members(path, needles, hits, needle_forms, data, spans, excepte
                 continue
             kind, unpacked_data = unpacked
             place = "rootfs.tar member %s (%s)" % (escape_name(name, needle_forms), kind)
-            found, capped = find_hits(unpacked_data, needles)
+            found, capped, _excepted = find_hits(unpacked_data, needles)
             for _start, _end, what in found:
                 hits.add(place, what, name)
                 if hits.truncated:
@@ -914,12 +954,8 @@ def check_candidate(directory, needles):
                         if error is None:
                             error = type(exc).__name__
                     if not hits.truncated:
-                        found, capped = find_hits(data, needles)
-                        excepted_here = 0
+                        found, capped, excepted_here = find_hits(data, needles, spans=spans)
                         for _start, _end, what in found:
-                            if _pem_hit_excepted(data, _start, _end, what, spans):
-                                excepted_here += 1
-                                continue
                             hits.add("rootfs.tar (whole file)", what)
                             if hits.truncated:
                                 break
@@ -936,12 +972,8 @@ def check_candidate(directory, needles):
                                 error = type(exc).__name__
                     if not hits.truncated:
                         place = escape_name(path.name, needle_forms)
-                        found, capped = find_hits(data, needles)
-                        excepted_here = 0
+                        found, capped, excepted_here = find_hits(data, needles, spans=spans)
                         for _start, _end, what in found:
-                            if _pem_hit_excepted(data, _start, _end, what, spans):
-                                excepted_here += 1
-                                continue
                             hits.add(place, what)
                             if hits.truncated:
                                 break
@@ -955,6 +987,9 @@ def check_candidate(directory, needles):
     if excepted_lines:
         print("\n".join(excepted_lines))
     if not hits.entries and error is None:
+        if hits.truncated:
+            # A truncated scan never finished; it may not report success.
+            raise ValueError("scan truncated: the search stopped at its cap before the scan finished")
         return
     if hits.entries:
         member_names = {member for _place, _what, member in hits.entries if member is not None}
