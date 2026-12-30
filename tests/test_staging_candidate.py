@@ -27,6 +27,26 @@ from tools.staging_manifest import INSTALL_INPUTS, ROLES, write_manifest
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 
+# Base64 filler for the DER-shaped fixtures: all base64 characters, a digit among the
+# first 40, and long enough that each prefix below plus the filler gives 64 characters.
+DER_FILLER = b"9aB2cD3eF4gH5iJ6kL7mN8oP0qR1sT2uV3wX4yZ5A6b7C8d9E0f1G2h3I4j5K6l7M8n9"
+
+
+def der_line(prefix):
+    """A 64-character DER-shaped line: a real key-format prefix, then base64 filler."""
+    return (prefix + DER_FILLER)[:64]
+
+
+def pem_header(label):
+    # A PEM header built from parts at runtime, so no source line holds a
+    # complete one.
+    return b"-----BEGIN " + label + b"-----"
+
+
+def pem_footer(label):
+    # The matching END line, built the same way.
+    return b"-----END " + label + b"-----"
+
 
 class CandidateWorkflow(unittest.TestCase):
     def setUp(self):
@@ -315,6 +335,327 @@ class CandidateScan(unittest.TestCase):
                         check_candidate(self.directory, self.needles)
                     self.assertIn("usr.erofs: PEM private key block (%s)" % shown[header], str(caught.exception))
 
+    def test_pem_header_without_a_line_break_after_it_fails(self):
+        # A compiled program may store a key as concatenated C strings: the header is
+        # directly followed by base64, or separated from it by spaces or tabs, and the
+        # block's lines may end in CR LF. The run is DER-shaped. Each is refused and named
+        # with the fixed label.
+        for header, line, linebreak, expected in (
+                (b"EC PRIVATE KEY", der_line(b"MHcCAQEEI"), b"\n", "EC PRIVATE KEY"),
+                (b"PRIVATE KEY", der_line(b"MIIEvQIBADAN"), b"\r\n", "PRIVATE KEY"),
+                (b"RSA PRIVATE KEY", der_line(b"MIIEowIBAAKC"), b"\n", "RSA PRIVATE KEY"),
+                (b"PRIVATE KEY", der_line(b"MC4CAQAwBQYDK2Vw"), b"\n", "PRIVATE KEY")):
+            for separator in (b"", b" ", b"\t"):
+                with self.subTest(header=header, separator=separator, linebreak=linebreak):
+                    self.archive.write_bytes(b"-----BEGIN " + header + b"-----" + separator + line
+                                             + linebreak + DER_FILLER[:64] + linebreak + b"-----END " + header
+                                             + b"-----" + linebreak)
+                    with self.assertRaises(ValueError) as caught:
+                        check_candidate(self.directory, self.needles)
+                    self.assertIn("usr.erofs: PEM private key block (%s)" % expected, str(caught.exception))
+
+    def test_base64_of_plain_data_glued_to_the_header_is_not_a_hit(self):
+        # A long run that starts with M but decodes to plain data is not key-shaped:
+        # base64 of ordinary bytes after a header is not refused, with any ending.
+        payload = base64.b64encode(b"0123456789abcdef" * 3)  # 64 base64 chars, no padding
+        for tail in (b"\n", b"\x00", b'"', b",", b")", b"\\",
+                     pem_footer(b"EC PRIVATE KEY"), b""):
+            with self.subTest(tail=tail):
+                self.archive.write_bytes(pem_header(b"EC PRIVATE KEY") + payload + tail)
+                check_candidate(self.directory, self.needles)
+
+    def test_harmless_candidates_cannot_fill_the_cap(self):
+        # A long stretch of candidates that are not key-shaped counts nothing and does
+        # not truncate the scan: a real key as a glued key-shaped block in a later tar
+        # member is still refused and named, and the run is not marked truncated.
+        harmless = b"".join((pem_header(b"PRIVATE KEY") + b"\x00harmlessidentifier%03d\x00") % i
+                            for i in range(300))
+        glued = (pem_header(b"RSA PRIVATE KEY")
+                 + base64.b64encode(b"\x30\x82\x04\xa4\x02\x01\x00" + bytes(range(41))) + b"\x00")
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            for name, contents in (("usr/share/one/notes.bin", harmless),
+                                   ("usr/share/two/notes.bin", glued)):
+                member = tarfile.TarInfo(name)
+                member.size = len(contents)
+                archive.addfile(member, io.BytesIO(contents))
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, self.needles)
+        message = str(caught.exception)
+        self.assertIn("PEM private key block (RSA PRIVATE KEY)", message)
+        self.assertNotIn("more hits not listed", message)
+
+    def test_one_line_pem_block_glued_to_realistic_key_lines_fails(self):
+        # Real key formats, glued to the header: EC, PKCS8, RSA and Ed25519 PKCS8, each a
+        # 64-character DER-shaped line, ended by every terminator the glued rule admits --
+        # a line break, a NUL byte, a double quote, a comma, a closing parenthesis, a
+        # backslash, the closing header, or end of data.
+        for header, line in (
+                (b"EC PRIVATE KEY", der_line(b"MHcCAQEEI")),
+                (b"PRIVATE KEY", der_line(b"MIIEvQIBADAN")),
+                (b"RSA PRIVATE KEY", der_line(b"MIIEowIBAAKC")),
+                (b"PRIVATE KEY", der_line(b"MC4CAQAwBQYDK2Vw"))):
+            for tail in (b"\n", b"\x00", b'"', b",", b")", b"\\",
+                         pem_footer(b"EC PRIVATE KEY"), b""):
+                with self.subTest(line=line[:9], tail=tail):
+                    self.archive.write_bytes(b"-----BEGIN " + header + b"-----" + line + tail)
+                    with self.assertRaises(ValueError) as caught:
+                        check_candidate(self.directory, self.needles)
+                    self.assertIn("usr.erofs: PEM private key block (%s)" % header.decode("ascii"),
+                                  str(caught.exception))
+
+    def test_glued_der_shaped_line_fails(self):
+        # A compiled program may store the whole key on one line: the header glued to the
+        # start of a PKCS8 SEQUENCE (0x30 0x82 0x04 0xa4 0x02 0x01 0x00) in base64, ended
+        # by every terminator the candidate admits -- a line break, a NUL byte, a double
+        # quote, a comma, a closing parenthesis, a backslash, the closing header, or end
+        # of data.
+        line = base64.b64encode(b"\x30\x82\x04\xa4\x02\x01\x00" + bytes(range(41)))
+        for tail in (b"\n", b"\x00", b'"', b",", b")", b"\\",
+                     pem_footer(b"EC PRIVATE KEY"), b""):
+            with self.subTest(tail=tail):
+                self.archive.write_bytes(pem_header(b"EC PRIVATE KEY") + line + tail)
+                with self.assertRaises(ValueError) as caught:
+                    check_candidate(self.directory, self.needles)
+                self.assertIn("usr.erofs: PEM private key block (EC PRIVATE KEY)", str(caught.exception))
+
+    def test_short_glued_first_line_of_a_key_fails(self):
+        # The first line of a key may be only 16 characters: the Ed25519 PKCS8 prefix
+        # "MC4CAQAwBQYDK2Vw" decodes to a SEQUENCE starting with an INTEGER, so the glued
+        # key is refused even with such a short first line.
+        self.archive.write_bytes(pem_header(b"PRIVATE KEY") + b"MC4CAQAwBQYDK2Vw\n"
+                                 b"BgNVHREEODAEgYEA\x00")
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, self.needles)
+        self.assertIn("usr.erofs: PEM private key block (PRIVATE KEY)", str(caught.exception))
+
+    def test_thirty_two_char_glued_first_line_fails(self):
+        # A first line of 32 base64 characters (24 decoded bytes) still shows the DER
+        # shape, so the glued key is refused.
+        line = base64.b64encode(b"\x30\x82\x04\xa4\x02\x01\x00" + bytes(range(17)))
+        self.archive.write_bytes(pem_header(b"PRIVATE KEY") + line + b"\nrest of key here\x00")
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, self.needles)
+        self.assertIn("usr.erofs: PEM private key block (PRIVATE KEY)", str(caught.exception))
+
+    def test_glued_openssh_key_fails(self):
+        # An OpenSSH key is not DER: its base64 body starts with the openssh-key-v1
+        # magic. The glued block is refused, named with the fixed fallback label.
+        body = b"openssh-key-v1\x00" + b"\x00" * 16
+        self.archive.write_bytes(pem_header(b"OPENSSH PRIVATE KEY") + base64.b64encode(body) + b"\x00")
+        with self.assertRaises(ValueError) as caught:
+            check_candidate(self.directory, self.needles)
+        self.assertIn("usr.erofs: PEM private key block (other PRIVATE KEY label)", str(caught.exception))
+
+    def test_implausible_pgp_packet_length_is_not_a_hit(self):
+        # A run that decodes to a PGP packet tag carrying an implausible length (far
+        # outside 20-65535 bytes) is not a secret-key packet, not a hit.
+        self.archive.write_bytes(pem_header(b"PGP PRIVATE KEY BLOCK") + b"\x00loggingEnabledByDefault\x00")
+        check_candidate(self.directory, self.needles)
+
+    def test_glued_pgp_new_format_lengths_fail_under_a_pgp_header(self):
+        # The new-format 0xC5 secret-key packet: a two-octet length (192-223 plus the
+        # next byte, plus 192 -- here encoding 210) and a five-octet length (a 0xFF
+        # followed by a four-octet big-endian length), then version 4. Each is
+        # refused under a PGP header, glued or after one NUL.
+        two_octet = base64.b64encode(b"\xc5\xc0\x12\x04\x65\x00\x00\x00\x13\x05\x2b\x81" + bytes(36))
+        five_octet = base64.b64encode(b"\xc5\xff\x00\x00\x00\x3e\x04\x65\x00\x00\x00\x13\x05" + bytes(35))
+        for line in (two_octet, five_octet):
+            for separator in (b"", b"\x00"):
+                with self.subTest(line=line[:4], separator=separator):
+                    self.archive.write_bytes(pem_header(b"PGP PRIVATE KEY BLOCK")
+                                             + separator + line + b"\x00")
+                    with self.assertRaises(ValueError) as caught:
+                        check_candidate(self.directory, self.needles)
+                    self.assertIn("usr.erofs: PEM private key block (PGP PRIVATE KEY BLOCK)",
+                                  str(caught.exception))
+
+    def test_later_header_does_not_flag_an_earlier_candidate(self):
+        # The PGP decision reads only the header the candidate itself matched, up to the
+        # start of its run: a PGP header later in the file does not flag a run under a
+        # non-PGP header, even if that run decodes to a PGP-like byte.
+        self.archive.write_bytes(pem_header(b"PRIVATE KEY") + b"\x00lastBlockChecksum\x00"
+                                 + pem_header(b"PGP PUBLIC KEY BLOCK") + b"\x00")
+        check_candidate(self.directory, self.needles)
+
+    def test_pgp_tag_bytes_after_a_non_pgp_header_are_not_hits(self):
+        # The packet-tag test applies only under a PGP header: runs that decode to a
+        # PGP-like first byte after any other header are not key data.
+        for run in (b"loadPrivateKeyFromFile", b"lib/ssl/private/keys", b"lowercaseletters"):
+            with self.subTest(run=run):
+                self.archive.write_bytes(pem_header(b"PRIVATE KEY") + b"\x00" + run + b"\x00")
+                check_candidate(self.directory, self.needles)
+
+    def test_glued_encrypted_pkcs8_fails(self):
+        # The real start of an encrypted PKCS8 block, whose first element is the
+        # algorithm SEQUENCE holding the OID directly (30 82 05 2d 30 57 06 09 2a 86
+        # 48 86 ..), under an ENCRYPTED PRIVATE KEY header: glued, or after a NUL,
+        # and ended by each terminator the candidate admits, it is refused and named
+        # with the fixed label.
+        line = base64.b64encode(b"\x30\x82\x05\x2d\x30\x57\x06\x09\x2a\x86\x48\x86" + bytes(range(12, 48)))
+        for separator in (b"", b"\x00"):
+            for tail in (b"\n", b"\x00", b'"', b",", b")", b"\\",
+                         pem_footer(b"ENCRYPTED PRIVATE KEY"), b""):
+                with self.subTest(separator=separator, tail=tail):
+                    self.archive.write_bytes(pem_header(b"ENCRYPTED PRIVATE KEY")
+                                             + separator + line + tail)
+                    with self.assertRaises(ValueError) as caught:
+                        check_candidate(self.directory, self.needles)
+                    self.assertIn("usr.erofs: PEM private key block (ENCRYPTED PRIVATE KEY)",
+                                  str(caught.exception))
+
+    def test_glued_encrypted_pkcs8_long_form_inner_sequence_fails(self):
+        # An encrypted PKCS8 block whose algorithm SEQUENCE carries a long-form
+        # length (30 81 91 06 09 ..), the real start 30 82 05 68 30 81 91 06 09 2a
+        # 86 48 86 f7 0d 01 05 0d: under an ENCRYPTED PRIVATE KEY header, glued or
+        # after one NUL, and ended by each terminator the candidate admits, it is
+        # refused and named with the fixed label.
+        line = base64.b64encode(b"\x30\x82\x05\x68\x30\x81\x91\x06\x09\x2a\x86\x48\x86"
+                                b"\xf7\x0d\x01\x05\x0d" + bytes(range(18, 48)))
+        for separator in (b"", b"\x00"):
+            for tail in (b"\n", b"\x00", b'"', b",", b")", b"\\",
+                         pem_footer(b"ENCRYPTED PRIVATE KEY"), b""):
+                with self.subTest(separator=separator, tail=tail):
+                    self.archive.write_bytes(pem_header(b"ENCRYPTED PRIVATE KEY")
+                                             + separator + line + tail)
+                    with self.assertRaises(ValueError) as caught:
+                        check_candidate(self.directory, self.needles)
+                    self.assertIn("usr.erofs: PEM private key block (ENCRYPTED PRIVATE KEY)",
+                                  str(caught.exception))
+
+    def test_encrypted_pkcs8_without_an_oid_is_not_a_hit(self):
+        # The same long-form bytes with the OID tag replaced by a NULL tag (no OID
+        # inside the algorithm SEQUENCE) is not key-shaped, not a hit.
+        line = base64.b64encode(b"\x30\x82\x05\x68\x30\x81\x91\x05" + bytes(range(11, 48)))
+        self.archive.write_bytes(pem_header(b"ENCRYPTED PRIVATE KEY") + b"\x00" + line + b"\x00")
+        check_candidate(self.directory, self.needles)
+
+    def test_glued_pbes1_encrypted_pkcs8_fails(self):
+        # Older encrypted PKCS8 (PBES1) carries a 28-byte algorithm SEQUENCE
+        # (30 1c 06 0a ..): the inner short-form floor is 0x0a, so the real start
+        # 30 82 01 a6 30 1c 06 0a 2a 86 48 86 f7 0d 01 0c 01 03 (base64
+        # MIIBpjAcBgoqhkiG9w0BDAED) is refused under an ENCRYPTED PRIVATE KEY
+        # header, glued or after one NUL.
+        line = base64.b64encode(b"\x30\x82\x01\xa6\x30\x1c\x06\x0a\x2a\x86\x48\x86"
+                                b"\xf7\x0d\x01\x0c\x01\x03" + bytes(range(18, 48)))
+        for separator in (b"", b"\x00"):
+            with self.subTest(separator=separator):
+                self.archive.write_bytes(pem_header(b"ENCRYPTED PRIVATE KEY")
+                                         + separator + line + b"\x00")
+                with self.assertRaises(ValueError) as caught:
+                    check_candidate(self.directory, self.needles)
+                self.assertIn("usr.erofs: PEM private key block (ENCRYPTED PRIVATE KEY)",
+                              str(caught.exception))
+
+    def test_glued_pgp_secret_key_packet_fails_only_under_a_pgp_header(self):
+        # A real-shaped OpenPGP secret-key packet (tag 0x95, its two-octet length,
+        # version 4) is refused under a PGP header and not refused, the same bytes,
+        # under any other: the packet-tag test applies only where such a packet lives.
+        body = base64.b64encode(b"\x95\x03\xbe\x04" + bytes(range(20)))
+        for header, refused in ((b"PGP PRIVATE KEY BLOCK", True), (b"PRIVATE KEY", False)):
+            with self.subTest(header=header):
+                self.archive.write_bytes(b"-----BEGIN " + header + b"-----" + body + b"\n")
+                if refused:
+                    with self.assertRaises(ValueError) as caught:
+                        check_candidate(self.directory, self.needles)
+                    self.assertIn("usr.erofs: PEM private key block (PGP PRIVATE KEY BLOCK)", str(caught.exception))
+                else:
+                    check_candidate(self.directory, self.needles)
+
+    def test_all_zero_der_is_not_a_key_start(self):
+        # "MDAwMDAwMDAwMDAw" is twelve ASCII zeros: a SEQUENCE whose first element is
+        # another all-zero SEQUENCE, no INTEGER version, no OID -- not a plausible key
+        # start, not a hit.
+        self.archive.write_bytes(pem_header(b"EC PRIVATE KEY") + b"MDAwMDAwMDAwMDAw\x00")
+        check_candidate(self.directory, self.needles)
+
+    def test_real_key_starts_are_key_shaped(self):
+        # The DER starts of the key formats the scan must catch: RSA and PKCS8
+        # (30 82 .. 02 01 00), EC (30 77 02 01 01), Ed25519 PKCS8 (30 2e 02 01 00),
+        # and encrypted PKCS8 (30 82 .. 30 .. 06 ..: the OID directly inside the
+        # algorithm SEQUENCE). Each glued to the header is refused and named.
+        starts = (b"\x30\x82\x04\xa4\x02\x01\x00", b"\x30\x77\x02\x01\x01",
+                  b"\x30\x2e\x02\x01\x00", b"\x30\x82\x05\x2d\x30\x57\x06\x09\x2a\x86\x48\x86")
+        for start in starts:
+            with self.subTest(start=start[:4].hex()):
+                line = base64.b64encode(start + bytes(range(len(start), 48)))
+                self.archive.write_bytes(pem_header(b"PRIVATE KEY") + line + b"\x00")
+                with self.assertRaises(ValueError) as caught:
+                    check_candidate(self.directory, self.needles)
+                self.assertIn("usr.erofs: PEM private key block (PRIVATE KEY)", str(caught.exception))
+
+    def test_non_key_shaped_glued_runs_are_not_hits(self):
+        # A run that starts like key data on the surface but decodes to other things is
+        # not refused: "M" + "A"s decodes to a SEQUENCE header without an INTEGER or
+        # SEQUENCE first element, and identifiers glued to the header either carry no
+        # 16-character base64 run or do not decode to key data.
+        for content in (pem_header(b"PRIVATE KEY") + b"M" + b"A" * 39 + b"0AAA\x00",
+                        pem_header(b"PRIVATE KEY") + b"MyKeyHandlerFunc\x00",
+                        pem_header(b"PGP PRIVATE KEY BLOCK") + b"b3Base64LikeName\x00",
+                        pem_header(b"EC PRIVATE KEY") + b"lQpg_keyid_thing\x00"):
+            with self.subTest(content=content):
+                self.archive.write_bytes(content)
+                check_candidate(self.directory, self.needles)
+
+    def test_one_line_pem_block_glued_with_separators_fails(self):
+        # The key may sit in the C string after the header's own NUL terminator, and spaces
+        # may separate the header from the key; a line break before the key is the other
+        # spelling. Each is refused and named with the fixed label.
+        der = base64.b64encode(b"\x30\x82\x04\xa4\x02\x01\x00" + bytes(range(41)))
+        for content in (pem_header(b"EC PRIVATE KEY") + b"\x00" + der + b"\x00",
+                        pem_header(b"EC PRIVATE KEY") + b" " + der + b"\n",
+                        pem_header(b"EC PRIVATE KEY") + b"\n" + der + b"\x00"):
+            with self.subTest(content=content):
+                self.archive.write_bytes(content)
+                with self.assertRaises(ValueError) as caught:
+                    check_candidate(self.directory, self.needles)
+                self.assertIn("usr.erofs: PEM private key block (EC PRIVATE KEY)", str(caught.exception))
+
+    def test_glued_branch_refuses_short_runs_and_prose(self):
+        # Ordinary text over a header is not key data: none of these is a hit -- prose or a
+        # symbol glued to the header, a run that is too short, digitless, or not starting
+        # with M, and a short line after a line break.
+        for content in (b"Expected " + pem_header(b"PRIVATE KEY") + b" header\x00",
+                        b"Missing " + pem_header(b"PRIVATE KEY") + b" marker\n",
+                        pem_header(b"PRIVATE KEY") + b" see RFC 5958\x00",
+                        pem_header(b"PRIVATE KEY") + b"ABCDEFGHIJKLMNO\x00",
+                        b"Insert " + pem_header(b"PRIVATE KEY") + b" programmatically.\x00",
+                        pem_header(b"PRIVATE KEY") + b"\x00InvalidPasswordException\x00",
+                        pem_header(b"PRIVATE KEY") + b" Misconfiguration\x00",
+                        pem_header(b"PRIVATE KEY") + b"\x00/usr/lib/ssl/private\x00",
+                        pem_header(b"PRIVATE KEY") + b"\nREDACTED\x00"):
+            with self.subTest(content=content):
+                self.archive.write_bytes(content)
+                check_candidate(self.directory, self.needles)
+
+    def test_long_whitespace_run_after_the_header_is_bounded(self):
+        # A huge run of spaces after the header must not slow the scan down: the whitespace
+        # runs in the new branch are bounded (the old line-break rule keeps its own), and
+        # this is not a hit. The scan completing is the assertion.
+        self.archive.write_bytes(pem_header(b"PRIVATE KEY") + b" " * 200000 + b"x")
+        check_candidate(self.directory, self.needles)
+
+    def test_pem_label_of_a_header_without_a_line_break(self):
+        # Base64 glued to the closing dashes: the label is still the fixed header name and
+        # never carries base64.
+        for raw, expected in (
+                (pem_header(b"EC PRIVATE KEY") + b"MHcCAQEEIAfixturebase64data\n", "EC PRIVATE KEY"),
+                (pem_header(b"PRIVATE KEY") + b" MIIBIGEDCAfixturedata\n", "PRIVATE KEY"),
+                (pem_header(b"RSA PRIVATE KEY") + b"\tMIIBIGEDCAfixturedata\n", "RSA PRIVATE KEY"),
+                (pem_header(b"PGP PRIVATE KEY BLOCK") + b"MHcCAQEEIAfixturedata\n", "PGP PRIVATE KEY BLOCK")):
+            with self.subTest(expected=expected):
+                self.assertEqual(checker.pem_label(raw, 0), expected)
+
+    def test_header_followed_by_non_base64_is_not_a_hit(self):
+        # The bare words, a header over "!!", and a header over plain English words are not
+        # PEM blocks: the base64 start and end rule still applies, so none is a hit.
+        for content in (b"\x7fELF\0unsafe audit metadata\0PRIVATE KEY\0",
+                        pem_header(b"PRIVATE KEY") + b"!!\n",
+                        pem_header(b"PRIVATE KEY") + b" the quick brown fox\n"):
+            with self.subTest(content=content):
+                self.archive.write_bytes(content)
+                check_candidate(self.directory, self.needles)
+
     def test_compressed_initrd_after_early_cpio(self):
         path = self.directory / "initrd.img"
         prefix = uki.cmdline_initrd_prefix(b"quiet") + bytes(8)
@@ -451,7 +792,7 @@ class CandidateScan(unittest.TestCase):
 
     def test_refusal_lists_every_hit_in_one_run(self):
         members = [
-            ("usr/share/one/leak.gz", gzip.compress(b"-----BEGIN RSA PRIVATE KEY-----\r\nYWJjZA==\r\n")),
+            ("usr/share/one/leak.gz", gzip.compress(pem_header(b"RSA PRIVATE KEY") + b"\r\nYWJjZA==\r\n")),
             ("usr/share/two/leak.gz", gzip.compress(self.seed)),
         ]
         path = self.directory / "rootfs.tar"
