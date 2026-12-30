@@ -355,17 +355,24 @@ class CandidateScan(unittest.TestCase):
 
     def test_harmless_candidates_cannot_fill_the_cap(self):
         # A long stretch of candidates that are not key-shaped counts nothing and does
-        # not truncate the scan: a real line-break block later in the same file is still
-        # refused and named, and no cap is set.
+        # not truncate the scan: a real key as a glued key-shaped block in a later tar
+        # member is still refused and named, and the run is not marked truncated.
         harmless = b"".join(b"-----BEGIN PRIVATE KEY-----\x00harmlessidentifier%03d\x00" % i
                             for i in range(300))
-        block = (b"-----BEGIN RSA PRIVATE KEY-----\r\n"
-                 + base64.b64encode(b"\x30\x82\x04\xa4\x02\x01\x00" + bytes(range(41))) + b"\r\n"
-                 + b"-----END RSA PRIVATE KEY-----\r\n")
-        self.archive.write_bytes(harmless + block)
+        glued = (b"-----BEGIN RSA PRIVATE KEY-----"
+                 + base64.b64encode(b"\x30\x82\x04\xa4\x02\x01\x00" + bytes(range(41))) + b"\x00")
+        path = self.directory / "rootfs.tar"
+        with tarfile.open(path, "w") as archive:
+            for name, contents in (("usr/share/one/notes.bin", harmless),
+                                   ("usr/share/two/notes.bin", glued)):
+                member = tarfile.TarInfo(name)
+                member.size = len(contents)
+                archive.addfile(member, io.BytesIO(contents))
         with self.assertRaises(ValueError) as caught:
             check_candidate(self.directory, self.needles)
-        self.assertIn("usr.erofs: PEM private key block (RSA PRIVATE KEY)", str(caught.exception))
+        message = str(caught.exception)
+        self.assertIn("PEM private key block (RSA PRIVATE KEY)", message)
+        self.assertNotIn("more hits not listed", message)
 
     def test_one_line_pem_block_glued_to_realistic_key_lines_fails(self):
         # Real key formats, glued to the header: EC, PKCS8, RSA and Ed25519 PKCS8, each a
@@ -429,6 +436,12 @@ class CandidateScan(unittest.TestCase):
             check_candidate(self.directory, self.needles)
         self.assertIn("usr.erofs: PEM private key block (other PRIVATE KEY label)", str(caught.exception))
 
+    def test_implausible_pgp_packet_length_is_not_a_hit(self):
+        # A run that decodes to a PGP packet tag carrying an implausible length (far
+        # outside 20-65535 bytes) is not a secret-key packet, not a hit.
+        self.archive.write_bytes(b"-----BEGIN PGP PRIVATE KEY BLOCK-----\x00loggingEnabledByDefault\x00")
+        check_candidate(self.directory, self.needles)
+
     def test_pgp_tag_bytes_after_a_non_pgp_header_are_not_hits(self):
         # The packet-tag test applies only under a PGP header: runs that decode to a
         # PGP-like first byte after any other header are not key data.
@@ -436,6 +449,24 @@ class CandidateScan(unittest.TestCase):
             with self.subTest(run=run):
                 self.archive.write_bytes(b"-----BEGIN PRIVATE KEY-----\x00" + run + b"\x00")
                 check_candidate(self.directory, self.needles)
+
+    def test_glued_encrypted_pkcs8_fails(self):
+        # The real start of an encrypted PKCS8 block, whose first element is the
+        # algorithm SEQUENCE holding the OID directly (30 82 05 2d 30 57 06 09 2a 86
+        # 48 86 ..), under an ENCRYPTED PRIVATE KEY header: glued, or after a NUL,
+        # and ended by each terminator the candidate admits, it is refused and named
+        # with the fixed label.
+        line = base64.b64encode(b"\x30\x82\x05\x2d\x30\x57\x06\x09\x2a\x86\x48\x86" + bytes(range(12, 48)))
+        for separator in (b"", b"\x00"):
+            for tail in (b"\n", b"\x00", b'"', b",", b")", b"\\",
+                         b"-----END ENCRYPTED PRIVATE KEY-----", b""):
+                with self.subTest(separator=separator, tail=tail):
+                    self.archive.write_bytes(b"-----BEGIN ENCRYPTED PRIVATE KEY-----"
+                                             + separator + line + tail)
+                    with self.assertRaises(ValueError) as caught:
+                        check_candidate(self.directory, self.needles)
+                    self.assertIn("usr.erofs: PEM private key block (ENCRYPTED PRIVATE KEY)",
+                                  str(caught.exception))
 
     def test_glued_pgp_secret_key_packet_fails_only_under_a_pgp_header(self):
         # A real-shaped OpenPGP secret-key packet (tag 0x95, its two-octet length,
@@ -462,10 +493,10 @@ class CandidateScan(unittest.TestCase):
     def test_real_key_starts_are_key_shaped(self):
         # The DER starts of the key formats the scan must catch: RSA and PKCS8
         # (30 82 .. 02 01 00), EC (30 77 02 01 01), Ed25519 PKCS8 (30 2e 02 01 00),
-        # and encrypted PKCS8 (30 82 .. 02 01 00 30 .. 06 ..). Each glued to the
-        # header is refused and named.
+        # and encrypted PKCS8 (30 82 .. 30 .. 06 ..: the OID directly inside the
+        # algorithm SEQUENCE). Each glued to the header is refused and named.
         starts = (b"\x30\x82\x04\xa4\x02\x01\x00", b"\x30\x77\x02\x01\x01",
-                  b"\x30\x2e\x02\x01\x00", b"\x30\x82\x01\x93\x02\x01\x00\x30\x0d\x06\x09")
+                  b"\x30\x2e\x02\x01\x00", b"\x30\x82\x05\x2d\x30\x57\x06\x09\x2a\x86\x48\x86")
         for start in starts:
             with self.subTest(start=start[:4].hex()):
                 line = base64.b64encode(start + bytes(range(len(start), 48)))
