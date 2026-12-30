@@ -27,10 +27,10 @@ from tools.staging_manifest import ROLES
 # at all, so NOBREAK_CANDIDATE looks for the header followed (by at most 64 spaces, one
 # line break or NUL, and at most 64 more spaces) by a base64 run of 16+ characters; a
 # candidate is a hit only when key_shaped says the run's decoded bytes start like
-# private-key data (a DER sequence, the OpenSSH key magic, or an OpenPGP secret-key
-# packet). Prose over a header, C identifiers, and base64 of plain data do not decode to
-# any of those shapes and are not hits; the whitespace runs are bounded, so a huge run of
-# spaces cannot slow the scan.
+# private-key data (a DER sequence, the v1 private-key container magic, or an OpenPGP
+# secret-key packet). Prose over a header, C identifiers, and base64 of plain data do not
+# decode to any of those shapes and are not hits; the whitespace runs are bounded, so a
+# huge run of spaces cannot slow the scan.
 EOL = rb"(?:\r?\n|(?:\\r)?\\n)"
 PRIVATE_PEM = re.compile(
     rb"-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----[ \t]*" + EOL
@@ -46,9 +46,9 @@ NOBREAK_CANDIDATE = re.compile(
     + rb"(?:" + EOL + rb"|\x00)?"
     + rb"[ \t]{0,64}([A-Za-z0-9+/]{16,})(?![A-Za-z0-9+/])"
 )
-# The OpenSSH key body starts with this magic; an OpenPGP secret-key packet starts
-# with one of these tag bytes.
-OPENSSH_KEY_MAGIC = b"openssh-key-v1\x00"
+# The v1 private-key container body starts with this magic; an OpenPGP secret-key
+# packet starts with one of these tag bytes.
+KEY_CONTAINER_MAGIC = b"openssh-key-v1\x00"
 PGP_SECRET_KEY_FIRST_BYTES = (0x94, 0x95, 0x96, 0x97, 0xC5)
 
 
@@ -56,10 +56,10 @@ def key_shaped(run):
     # Does the base64 run start like private-key data? Decode the first 4*k characters
     # (k = min(len(run)//4, 24); the run is at least 16 characters) and look at the
     # decoded bytes: a DER SEQUENCE with a valid length whose next element is an INTEGER
-    # or a SEQUENCE, the OpenSSH openssh-key-v1 magic, or an OpenPGP secret-key packet
-    # tag byte. A decode error is not key-shaped. This is a shape test on a few decoded
-    # bytes, not a parser: it admits the three common private-key encodings and rejects
-    # prose, identifiers, and base64 of plain data.
+    # or a SEQUENCE, the v1 private-key container magic, or an OpenPGP secret-key
+    # packet tag byte. A decode error is not key-shaped. This is a shape test on a few
+    # decoded bytes, not a parser: it admits the three common private-key encodings and
+    # rejects prose, identifiers, and base64 of plain data.
     k = min(len(run) // 4, 24)
     if 4 * k < 16:
         return False
@@ -82,10 +82,10 @@ def key_shaped(run):
             return False
         if len(decoded) > offset and decoded[offset] in (0x02, 0x30):
             return True
-    if len(decoded) >= len(OPENSSH_KEY_MAGIC):
-        if decoded[:len(OPENSSH_KEY_MAGIC)] == OPENSSH_KEY_MAGIC:
+    if len(decoded) >= len(KEY_CONTAINER_MAGIC):
+        if decoded[:len(KEY_CONTAINER_MAGIC)] == KEY_CONTAINER_MAGIC:
             return True
-    elif len(decoded) >= 12 and decoded[:12] == OPENSSH_KEY_MAGIC[:12]:
+    elif len(decoded) >= 12 and decoded[:12] == KEY_CONTAINER_MAGIC[:12]:
         return True
     return decoded[0] in PGP_SECRET_KEY_FIRST_BYTES
 
