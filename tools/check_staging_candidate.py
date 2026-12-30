@@ -1,5 +1,6 @@
 """Check the flat TEST artifact before upload, without printing file contents."""
 import base64
+import binascii
 import bz2
 import gzip
 import hashlib
@@ -18,14 +19,169 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from deploy.baremetal import uki
 from tools.staging_manifest import ROLES
 
-# The daemon itself contains the words PRIVATE KEY. Require a PEM header and
-# the start of encoded data. Also catch JSON-escaped line endings and PGP armor.
+# The daemon itself contains the words PRIVATE KEY. Require a PEM header and key-shaped
+# data, not just the words. PRIVATE_PEM is the old line-break rule, unchanged: a line
+# break after the header (real or JSON-escaped), optional "Key: value" lines, an optional
+# blank line, then a base64 run of 2+ characters ending at a line break or end of data.
+# A compiled program may instead store a key as concatenated C strings with no line break
+# at all, so NOBREAK_CANDIDATE looks for the header followed (by at most 64 spaces, one
+# line break or NUL, and at most 64 more spaces) by a base64 run of 16+ characters; a
+# candidate is a hit only when key_shaped says the run's decoded bytes start like
+# private-key data (a plausible DER key start, the v1 private-key container magic, or an
+# OpenPGP secret-key packet under a PGP header). The check tests the shape of a few
+# decoded bytes, not a parser: it flags the common private-key encodings and, rarely,
+# non-key bytes that happen to start that way; a flag refuses the artifact, it never lets
+# a key pass. The header's prefix words and the whitespace runs are bounded, so long runs
+# of header-like text cannot slow the scan.
 EOL = rb"(?:\r?\n|(?:\\r)?\\n)"
 PRIVATE_PEM = re.compile(
     rb"-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY(?: BLOCK)?-----[ \t]*" + EOL
     + rb"(?:[A-Za-z-]+:[^\r\n\\]*" + EOL + rb")*(?:" + EOL + rb")?"
     + rb"[ \t]*[A-Za-z0-9+/]{2,}={0,2}[ \t]*(?:" + EOL + rb"|$)"
 )
+# The no-line-break candidate: the header, at most 64 spaces, one line break or NUL,
+# at most 64 more spaces, then a captured base64 run of 16+ characters at a run
+# boundary. The header's prefix words are bounded (20 characters, at most 4 of them), so
+# a run of header-like text cannot make the match slow. A candidate is a hit only when
+# key_shaped says the run's decoded bytes start like private-key data.
+NOBREAK_CANDIDATE = re.compile(
+    rb"-----BEGIN (?:[A-Z0-9-]{1,20} ){0,4}PRIVATE KEY(?: BLOCK)?-----[ \t]{0,64}"
+    + rb"(?:" + EOL + rb"|\x00)?"
+    + rb"[ \t]{0,64}([A-Za-z0-9+/]{16,})(?![A-Za-z0-9+/])"
+)
+# The v1 private-key container body starts with this magic.
+KEY_CONTAINER_MAGIC = b"openssh-key-v1\x00"
+
+
+def _der_key_start(b):
+    # A plausible private-key DER start: a SEQUENCE long enough to hold a key
+    # (a short-form length 0x20-0x7f, or a long form whose value fits its form:
+    # 0x81 needs >= 0x80, 0x82 needs >= 0x100, 0x83 needs >= 0x10000), whose
+    # first element is the INTEGER version 0 or 1, or a SEQUENCE that holds an
+    # OID right inside (encrypted PKCS8: 30 len 30 len 06).
+    if len(b) < 2 or b[0] != 0x30:
+        return False
+    length = b[1]
+    if 0x20 <= length < 0x80:
+        offset = 2
+    elif length == 0x81:
+        if len(b) < 3 or b[2] < 0x80:
+            return False
+        offset = 3
+    elif length == 0x82:
+        if len(b) < 4 or b[2] == 0:
+            return False
+        offset = 4
+    elif length == 0x83:
+        if len(b) < 5 or b[2] == 0:
+            return False
+        offset = 5
+    else:
+        return False
+    if len(b) <= offset:
+        return False
+    if b[offset] == 0x02:
+        # The INTEGER version, as RSA, EC, DSA and PKCS8 (incl. Ed25519's
+        # "30 2e 02 01 00") carry it.
+        return len(b) > offset + 2 and b[offset + 1] == 0x01 and b[offset + 2] in (0x00, 0x01)
+    # Encrypted PKCS8: the first element is the algorithm SEQUENCE and the OID sits
+    # directly inside it. The inner SEQUENCE takes a short form (floor 0x0a: an old
+    # encrypted PKCS8 algorithm SEQUENCE is 28 bytes), or 0x81 or 0x82 followed by
+    # its length bytes, then the OID tag right after those bytes.
+    if b[offset] != 0x30 or len(b) <= offset + 1:
+        return False
+    inner = b[offset + 1]
+    if 0x0a <= inner < 0x80:
+        oid_at = offset + 2
+    elif inner == 0x81:
+        if len(b) <= offset + 2 or b[offset + 2] < 0x80:
+            return False
+        oid_at = offset + 3
+    elif inner == 0x82:
+        if len(b) <= offset + 3 or b[offset + 2] == 0:
+            return False
+        oid_at = offset + 4
+    else:
+        return False
+    return len(b) > oid_at and b[oid_at] == 0x06
+
+
+def _pgp_secret_key_packet(b):
+    # An OpenPGP secret-key packet: an old-format tag whose low two bits give
+    # the length type (0x94 one byte, 0x95 two, 0x96 four, 0x97 none), or the
+    # new-format 0xC5 (a one-octet length under 192, a two-octet length of
+    # 192-223 plus the next byte plus 192, or a 0xFF followed by a four-octet
+    # big-endian length), then a version byte the secret-key data carries.
+    # The length, in every length form, is plausible for a key: 20 to 65535
+    # bytes.
+    if len(b) < 2:
+        return False
+    tag = b[0]
+    if tag in (0x94, 0x95, 0x96, 0x97):
+        version_at = 1 + {0x94: 1, 0x95: 2, 0x96: 4, 0x97: 0}[tag]
+        versions = (3, 4, 5, 6)
+    elif tag == 0xC5:
+        if b[1] < 192:
+            version_at = 2
+        elif b[1] < 224:
+            version_at = 3
+        elif b[1] == 0xFF:
+            version_at = 6
+        else:
+            return False
+        versions = (4, 5, 6)
+    else:
+        return False
+    if len(b) <= version_at:
+        return False
+    if tag == 0x94:
+        length = b[1]
+    elif tag == 0x95:
+        length = b[1] * 256 + b[2]
+    elif tag == 0x96:
+        length = b[1] * 256 ** 3 + b[2] * 256 ** 2 + b[3] * 256 + b[4]
+    elif tag == 0x97:
+        length = None
+    elif b[1] < 192:
+        length = b[1]
+    elif b[1] < 224:
+        length = (b[1] - 192) * 256 + b[2] + 192
+    else:
+        # A 0xFF first length octet: a four-octet big-endian length.
+        length = b[2] * 256 ** 3 + b[3] * 256 ** 2 + b[4] * 256 + b[5]
+    if length is not None and not 20 <= length <= 65535:
+        return False
+    return b[version_at] in versions
+
+
+def key_shaped(run, pgp=False):
+    # Does the base64 run start like private-key data? The run is at most the
+    # first 96 bytes of the candidate (at least 16 characters); decode the first
+    # 4*k characters (k = min(len(run)//4, 24)) and look at the decoded bytes:
+    # a plausible DER key start, the v1 private-key container magic, or -- under
+    # a PGP header only -- an OpenPGP secret-key packet. A decode error is not
+    # key-shaped. This is a shape test on a few decoded bytes, not a parser: it
+    # flags the common private-key encodings and, rarely, non-key bytes that
+    # happen to start that way; a flag refuses the artifact, it never lets a key
+    # pass.
+    k = min(len(run) // 4, 24)
+    if 4 * k < 16:
+        return False
+    try:
+        decoded = base64.b64decode(run[:4 * k], validate=True)
+    except binascii.Error:
+        return False
+    if not decoded:
+        return False
+    if _der_key_start(decoded):
+        return True
+    magic = KEY_CONTAINER_MAGIC
+    if len(decoded) >= len(magic):
+        if decoded[:len(magic)] == magic:
+            return True
+    elif len(decoded) >= 12 and decoded[:12] == magic[:12]:
+        return True
+    return pgp and _pgp_secret_key_packet(decoded)
 
 # A refusal lists the hits it collected, but collection stops at this many:
 # beyond it the rest is only reported as "more hits not listed".
@@ -69,9 +225,23 @@ def pem_label(data, pos):
     match = PEM_LABEL_WORDS.match(rest)
     if match is None:
         return "other PRIVATE KEY label"
-    # The word class admits '-', so the last word has swallowed the header's closing dashes;
-    # drop them before comparing ("RSA PRIVATE KEY-----" -> "RSA PRIVATE KEY").
-    words = match.group(0).decode("ascii").rstrip("-").split(" ")
+    # The word class admits '-', so the word holding the header's closing dashes has
+    # swallowed them, and base64 following the header without a line break is glued to
+    # them ("KEY-----MHcCAQEEIA"), with the "-----END " header possibly in the window too.
+    # The closing dashes always sit in the word ending the header -- the one that ends in
+    # "KEY" or "BLOCK" before the dashes; a dash run anywhere else is inside a prefix word.
+    # Stop at that word so the label stops at the header and never carries base64.
+    raw_words = match.group(0).decode("ascii").split(" ")
+    words = []
+    for index, word in enumerate(raw_words):
+        head, dashes, _tail = word.partition("-----")
+        if not dashes:
+            words.append(word.rstrip("-") if index == len(raw_words) - 1 else word)
+            continue
+        if head in ("KEY", "BLOCK"):
+            words.append(head)
+            break
+        words.append(word)
     if "PRIVATE" not in words:
         return "other PRIVATE KEY label"
     i = words.index("PRIVATE")
@@ -170,7 +340,8 @@ def private_needles(private):
 
 def find_hits(data, needles, start=0, end=None):
     """Every hit in `data` within [start, end), as (start, end, what), bounded: at most
-    HIT_LIMIT positions per search (the PEM regex, and each needle) per scan. The searches
+    HIT_LIMIT positions per search (the PEM regex, the no-line-break candidate, and each
+    needle) per scan. The searches
     use find/search bounds on the buffer itself, never a copy of it. Returns (hits, capped):
     capped is true when a search stopped at its cap with more positions still matching, so the
     run must say more were not listed. The offsets locate a hit; they are never printed: a
@@ -179,6 +350,7 @@ def find_hits(data, needles, start=0, end=None):
         end = len(data)
     hits = []
     capped = False
+    pem_starts = set()
     pos = start
     while pos < end:
         match = PRIVATE_PEM.search(data, pos, end)
@@ -188,6 +360,33 @@ def find_hits(data, needles, start=0, end=None):
             capped = True
             break
         hits.append((match.start(), match.end(), "PEM private key block (%s)" % pem_label(data, match.start())))
+        pem_starts.add(match.start())
+        pos = match.end()
+    # A no-line-break candidate is a hit only when its run decodes to key-shaped
+    # bytes; one the line-break rule already reported at the same offset is not
+    # listed twice. Only real hits count: a run that is not key-shaped advances
+    # the search but counts nothing and does not set the truncated flag, so a
+    # long stretch of harmless runs cannot push a real key past the cap. The
+    # run is read from the buffer in a slice of at most 96 bytes, never copied
+    # whole; the PGP decision reads the header the candidate matched (up to the
+    # start of the run, at most 64 bytes), never past it.
+    pos = start
+    found = 0
+    while pos < end:
+        match = NOBREAK_CANDIDATE.search(data, pos, end)
+        if match is None:
+            break
+        run = data[match.start(1):min(match.end(1), match.start(1) + 96)]
+        header = data[match.start():min(match.start(1), match.start() + 64)]
+        if match.start() not in pem_starts and key_shaped(run, b"PGP" in header):
+            if found == HIT_LIMIT:
+                capped = True
+                break
+            found += 1
+            if len(hits) >= HIT_LIMIT:
+                capped = True
+                break
+            hits.append((match.start(), match.end(), "PEM private key block (%s)" % pem_label(data, match.start())))
         pos = match.end()
     for value, label in needles.items():
         next_start = data.find(value, start, end)
